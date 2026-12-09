@@ -1,0 +1,17 @@
+{
+  "name": "bot-keren",
+  "version": "1.0.0",
+  "description": "Bot WhatsApp: unduh video/musik, stiker, mute grup, tabungan, dan lainnya",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "setup": "bash setup.sh",
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "baileys": "latest",
+    "pino": "^9.0.0",
+    "qrcode": "^1.5.4",
+    "sharp": "^0.33.5"
+  }
+}
