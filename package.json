@@ -1,7 +1,7 @@
 {
   "name": "bot-keren",
-  "version": "2.0.0",
-  "description": "Bot WhatsApp: unduh video/musik, stiker, brat, game seru, mute grup, tabungan, dan lainnya",
+  "version": "3.0.0",
+  "description": "Bot WhatsApp: unduh video, stiker, brat, game seru, alat berguna, moderasi grup, tabungan",
   "type": "module",
   "main": "index.js",
   "engines": { "node": ">=18" },

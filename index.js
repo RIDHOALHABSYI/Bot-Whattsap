@@ -3,6 +3,7 @@ import makeWASocket, {
   DisconnectReason,
   fetchLatestBaileysVersion,
   downloadMediaMessage,
+  downloadContentFromMessage,
 } from 'baileys';
 import pino from 'pino';
 import sharp from 'sharp';
@@ -10,6 +11,7 @@ import QRCode from 'qrcode';
 import jsQR from 'jsqr';
 import fs from 'fs';
 import path from 'path';
+import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { execFile } from 'child_process';
 
@@ -20,9 +22,10 @@ const NOMOR = (process.argv[2] || '').replace(/\D/g, '');
 // false = hanya kamu sendiri (lewat chat ke diri sendiri / grup)
 const IZIN_SEMUA = true;
 const MAKS_MB = 90;                 // batas ukuran unduhan
-const MAKS_DURASI_MUSIK = 15 * 60;  // detik
+const MAKS_DURASI_MP3 = 15 * 60;    // detik
 const MAKS_BERSAMAAN = 2;           // unduhan yang boleh jalan bersamaan
-const KOTA_BAWAAN = 'Surabaya';     // dipakai !cuaca kalau tanpa nama kota
+const MAKS_SEKALI_LIHAT = 100;      // jumlah media sekali lihat yang disimpan (yang lama dihapus otomatis)
+const KOTA_BAWAAN = 'Surabaya';     // dipakai !cuaca dan !sholat kalau tanpa nama kota
 // ====================================
 
 const logger = pino({ level: 'warn' });
@@ -33,6 +36,7 @@ const p = (...x) => path.join(DIR, ...x);
 const TMP = p('unduhan'), SIMPAN = p('tersimpan'), DATA = p('data');
 const COOKIES = p('cookies.txt');
 for (const d of [TMP, SIMPAN, DATA]) fs.mkdirSync(d, { recursive: true });
+for (const f of fs.readdirSync(TMP)) { try { fs.unlinkSync(path.join(TMP, f)); } catch {} } // sisa unduhan lama
 
 // ---------- penyimpanan sederhana (JSON) ----------
 const muat = (nama, awal) => {
@@ -40,26 +44,50 @@ const muat = (nama, awal) => {
 };
 const tulis = (nama, nilai) => fs.writeFileSync(`${DATA}/${nama}.json`, JSON.stringify(nilai, null, 2));
 const tabungan = muat('tabungan', {});
-const favorit = muat('favorit', {});
+const catatan = muat('catatan', {});
 const senyap = new Set(muat('senyap', []));
+const pengaturanGrup = muat('grup', { welcome: [], antilink: [] });
+const welcome = new Set(pengaturanGrup.welcome || []);
+const antilink = new Set(pengaturanGrup.antilink || []);
+const simpanGrup = () => tulis('grup', { welcome: [...welcome], antilink: [...antilink] });
 const pengingat = muat('pengingat', []);
 // Indeks media sekali lihat: tetap ada walau bot dimatikan lalu dinyalakan lagi
-const sekaliIdx = muat('sekali', { cache: {}, terakhir: {} });
+const sekaliIdx = muat('sekali', { cache: {}, terakhir: {}, urutan: [] });
+sekaliIdx.cache ||= {}; sekaliIdx.terakhir ||= {};
+sekaliIdx.urutan ||= Object.keys(sekaliIdx.cache);
 const simpanIdx = () => tulis('sekali', sekaliIdx);
+// Catatan untuk !cek, supaya mudah mencari tahu kalau media sekali lihat tidak tertangkap
+const infoSekali = { masuk: 0, tersimpan: 0, gagal: 0, tertunda: 0, galat: '' };
 
 // ---------- alat bantu ----------
 const hapus = (...berkas) => berkas.forEach((f) => { try { if (f) fs.unlinkSync(f); } catch {} });
 const norm = (j) => (j || '').split('@')[0].split(':')[0];
 const rupiah = (n) => 'Rp' + Math.round(n).toLocaleString('id-ID');
-const acakDari = (arr) => arr[Math.floor(Math.random() * arr.length)];
 const UA = 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/124.0 Mobile Safari/537.36';
 
-// Hash tetap: nama yang sama selalu dapat hasil yang sama (biar seru dibanding-bandingkan)
-const hash = (s) => {
-  let h = 2166136261;
-  for (const c of String(s).toLowerCase().trim()) { h ^= c.codePointAt(0); h = Math.imul(h, 16777619); }
-  return h >>> 0;
-};
+// Acak yang TIDAK mengulang hasil sebelumnya untuk kunci yang sama (mis. chat + isi perintah)
+const hasilTerakhir = new Map();
+function acakBeda(kunci, buat) {
+  if (hasilTerakhir.size > 2000) hasilTerakhir.clear();
+  const lalu = hasilTerakhir.get(kunci);
+  let v = buat();
+  for (let i = 0; i < 20 && v === lalu; i++) v = buat();
+  hasilTerakhir.set(kunci, v);
+  return v;
+}
+const acakDari = (arr, kunci = '') => arr[acakBeda('pilih|' + kunci + '|' + arr.length, () => Math.floor(Math.random() * arr.length))];
+
+async function ambilJSON(url) {
+  const r = await fetch(url, { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(20000) });
+  if (!r.ok) throw new Error('Layanan menjawab HTTP ' + r.status);
+  return r.json();
+}
+// "1.000", "1,5", "250" -> angka
+function angkaBebas(s) {
+  const t = String(s).trim();
+  if (/^\d{1,3}(\.\d{3})+$/.test(t)) return parseFloat(t.replace(/\./g, ''));
+  return parseFloat(t.replace(',', '.'));
+}
 
 // Membuka bungkusan pesan (sekali lihat, pesan sementara, dll) dan mencatat apakah sekali lihat
 function bukaInfo(msg) {
@@ -75,11 +103,29 @@ function bukaInfo(msg) {
   return { isi: x, sekali };
 }
 const buka = (msg) => bukaInfo(msg).isi;
+const NODE = { gambar: 'imageMessage', video: 'videoMessage', audio: 'audioMessage', stiker: 'stickerMessage' };
+const TIPE = { gambar: 'image', video: 'video', audio: 'audio', stiker: 'sticker' };
 const jenisDari = (x) =>
   x?.imageMessage ? 'gambar' : x?.videoMessage ? 'video' : x?.stickerMessage ? 'stiker' : x?.audioMessage ? 'audio' : null;
 
-const unduh = (sock, pesan) =>
-  downloadMediaMessage(pesan, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+// Unduh media: cara biasa dulu, kalau gagal pakai cara langsung dari isi pesan
+async function unduhMedia(sock, pesan, isi) {
+  try {
+    return await downloadMediaMessage(pesan, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+  } catch (e1) {
+    const jenis = jenisDari(isi);
+    const node = jenis && isi[NODE[jenis]];
+    if (!node) throw e1;
+    try {
+      const aliran = await downloadContentFromMessage(node, TIPE[jenis]);
+      const potongan = [];
+      for await (const c of aliran) potongan.push(c);
+      const buf = Buffer.concat(potongan);
+      if (!buf.length) throw e1;
+      return buf;
+    } catch { throw e1; }
+  }
+}
 
 function parseUang(s) {
   const t = String(s || '').toLowerCase().replace(/rp\.?/g, '').trim();
@@ -128,7 +174,7 @@ function jalankan(cmd, args, timeout = 5 * 60 * 1000) {
   });
 }
 
-// Cari yt-dlp; kalau belum ada, unduh sendiri (Linux/Codespaces). Ini penyebab error "spawn yt-dlp ENOENT".
+// Cari yt-dlp; kalau belum ada, unduh sendiri (Linux/Codespaces)
 let YTDLP = null;
 const ytdlpSiap = siapkanYtdlp();
 async function siapkanYtdlp() {
@@ -175,9 +221,10 @@ function jelaskan(e) {
   const t = String(e?.message || e);
   if (/yt-dlp belum terpasang/i.test(t)) return 'yt-dlp belum terpasang di server bot. Jalankan: bash setup.sh lalu nyalakan ulang bot.';
   if (/ffmpeg belum terpasang/i.test(t)) return 'ffmpeg belum terpasang di server bot. Jalankan: bash setup.sh';
-  if (/sign in to confirm|not a bot|cookies/i.test(t)) return 'YouTube minta login (server dianggap bot). Pasang cookies.txt, lihat README.';
+  if (/sign in to confirm|not a bot|cookies/i.test(t)) return 'YouTube memblokir server bot (butuh cookies.txt). Coba link dari TikTok, Instagram, Facebook, atau X.';
   if (/private|login required|not available|unavailable/i.test(t)) return 'Konten privat, dihapus, atau dibatasi, jadi tidak bisa diunduh.';
-  if (/timed out|ETIMEDOUT|timeout/i.test(t)) return 'Waktu habis, coba lagi sebentar lagi.';
+  if (/timed out|ETIMEDOUT|timeout|aborted/i.test(t)) return 'Waktu habis, coba lagi sebentar lagi.';
+  if (/fetch failed/i.test(t)) return 'Gagal terhubung ke layanan di internet, coba lagi nanti.';
   return t;
 }
 
@@ -187,12 +234,9 @@ const cariFile = (id) => {
 };
 const idBaru = () => `${Date.now()}${Math.floor(Math.random() * 1000)}`;
 
-// ---------- TikTok lewat tikwm (cadangan/utama untuk TikTok) ----------
+// ---------- TikTok lewat tikwm (utama untuk TikTok, yt-dlp sebagai cadangan) ----------
 async function dataTikTok(url) {
-  const r = await fetch('https://www.tikwm.com/api/?hd=1&url=' + encodeURIComponent(url), {
-    headers: { 'user-agent': UA }, signal: AbortSignal.timeout(30000),
-  });
-  const j = await r.json();
+  const j = await ambilJSON('https://www.tikwm.com/api/?hd=1&url=' + encodeURIComponent(url));
   if (j.code !== 0 || !j.data) throw new Error(j.msg || 'TikTok tidak bisa dibaca');
   return j.data;
 }
@@ -212,79 +256,47 @@ async function tiktokVideo(url) {
   if (Array.isArray(d.images) && d.images.length) return { fotos: d.images.slice(0, 10), judul: d.title || 'TikTok' };
   const sumber = d.hdplay || d.play;
   if (!sumber) throw new Error('Video TikTok tidak ditemukan');
-  return { file: await simpanDariUrl(sumber, 'mp4'), judul: d.title || 'TikTok', link: url, durasi: '' };
+  return { file: await simpanDariUrl(sumber, 'mp4'), judul: d.title || 'TikTok' };
 }
 async function tiktokAudio(url) {
   const d = await dataTikTok(url);
   if (!d.music) throw new Error('Musik TikTok tidak ditemukan');
   const judul = [d.music_info?.title, d.music_info?.author].filter(Boolean).join(' - ') || d.title || 'TikTok';
-  return { file: await simpanDariUrl(d.music, 'mp3'), judul, link: url, durasi: '' };
+  return { file: await simpanDariUrl(d.music, 'mp3'), judul };
 }
 
 // ---------- yt-dlp ----------
-const TEMPLATE = 'before_dl:%(title)s\t%(webpage_url)s\t%(duration_string)s';
 async function ambilYtdlp(sumber, audio) {
   const id = idBaru();
   const opsi = audio
-    ? ['-x', '--audio-format', 'mp3', '--audio-quality', '2', '--match-filter', `duration<=${MAKS_DURASI_MUSIK}`]
+    ? ['-x', '--audio-format', 'mp3', '--audio-quality', '2', '--match-filter', `duration<=${MAKS_DURASI_MP3}`]
     : ['-f', 'bv*[height<=720]+ba/b[height<=720]/b', '--merge-output-format', 'mp4'];
   const out = await yt([
     ...opsi, '--max-filesize', `${MAKS_MB}M`,
-    '--print', TEMPLATE, '--no-simulate',
+    '--print', 'before_dl:%(title)s', '--no-simulate',
     '-o', `${TMP}/${id}.%(ext)s`, sumber,
   ]);
   const file = cariFile(id);
   if (!file) {
     throw new Error(audio
-      ? `Lagu tidak ditemukan atau lebih dari ${MAKS_DURASI_MUSIK / 60} menit.`
+      ? `Audio tidak ditemukan atau lebih dari ${MAKS_DURASI_MP3 / 60} menit.`
       : 'Video tidak bisa diunduh (mungkin terlalu besar, privat, atau dibatasi).');
   }
-  const baris = out.split('\n').find((l) => l.includes('\t')) || '';
-  const [judul, link, durasi] = baris.split('\t');
-  return { file, judul: (judul || 'Tanpa judul').trim(), link: link || '', durasi: durasi || '' };
+  return { file, judul: (out.split('\n').find(Boolean) || 'Tanpa judul').trim() };
 }
 
-// TikTok: coba tikwm dulu (lebih stabil), lalu yt-dlp. Lainnya: yt-dlp.
 async function ambil(sumber, audio) {
-  if (/^https?:/i.test(sumber) && tiktok(sumber)) {
+  if (tiktok(sumber)) {
     try { return await (audio ? tiktokAudio(sumber) : tiktokVideo(sumber)); }
     catch (e1) {
       try { return await ambilYtdlp(sumber, audio); }
-      catch (e2) { throw new Error(jelaskan(e2) === e2.message ? `${e2.message} (cadangan: ${e1.message})` : jelaskan(e2)); }
+      catch (e2) {
+        const j2 = jelaskan(e2);
+        throw new Error(j2 === e2.message ? `${j2} (TikTok: ${jelaskan(e1)})` : j2);
+      }
     }
   }
   return ambilYtdlp(sumber, audio);
-}
-
-// ---------- Spotify -> cari lagunya di YouTube ----------
-const dekode = (s) => s.replace(/&amp;/g, '&').replace(/&#x27;|&#39;/g, "'").replace(/&quot;/g, '"');
-async function judulSpotify(url) {
-  if (!/\/track\//.test(url)) throw new Error('Spotify: kirim link satu lagu (track), bukan album atau playlist.');
-  const bersih = url.split('?')[0];
-  let t = '';
-  try {
-    const html = await (await fetch(bersih, { headers: { 'user-agent': 'Mozilla/5.0' } })).text();
-    t = dekode((html.match(/<title>([^<]+)<\/title>/i) || [])[1] || '');
-  } catch {}
-  if (!t) {
-    try {
-      const j = await (await fetch('https://open.spotify.com/oembed?url=' + encodeURIComponent(bersih))).json();
-      t = j.title || '';
-    } catch {}
-  }
-  if (!t) throw new Error('Gagal membaca judul dari link Spotify.');
-  t = t.replace(/\s*\|\s*Spotify\s*$/i, '')
-       .replace(/\s+-\s+(song|lagu)\s+(and lyrics\s+|dan lirik\s+)?(by|oleh)\s+/i, ' ')
-       .replace(/\s+·\s+/g, ' ');
-  return t + ' audio';
-}
-async function sumberMusik(teks) {
-  if (/^https?:\/\//i.test(teks)) {
-    if (!urlAman(teks)) throw new Error('Link tidak diizinkan.');
-    if (/open\.spotify\.com/i.test(teks)) return 'ytsearch1:' + (await judulSpotify(teks));
-    return teks;
-  }
-  return 'ytsearch1:' + teks;
 }
 
 // ---------- stiker ----------
@@ -294,7 +306,7 @@ async function bikinStiker(buf, video) {
       .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
       .webp().toBuffer();
   }
-  const id = Date.now();
+  const id = idBaru();
   const masuk = `${TMP}/${id}.mp4`, keluar = `${TMP}/${id}.webp`;
   fs.writeFileSync(masuk, buf);
   try {
@@ -357,15 +369,23 @@ async function bacaQR(buf) {
 // ---------- info grup ----------
 async function infoGrup(sock, jid, m) {
   const meta = await sock.groupMetadata(jid);
-  const pengirim = [m.key.participant, m.key.participantAlt].filter(Boolean).map(norm);
-  const admin = meta.participants.filter((p) => p.admin)
-    .flatMap((p) => [p.id, p.lid, p.phoneNumber]).filter(Boolean).map(norm);
-  const aku = [sock.user?.id, sock.user?.lid].filter(Boolean).map(norm);
+  const pengirim = [m?.key?.participant, m?.key?.participantAlt].filter(Boolean).map(norm);
+  const adminIds = meta.participants.filter((x) => x.admin)
+    .flatMap((x) => [x.id, x.lid, x.phoneNumber]).filter(Boolean).map(norm);
+  const akuIds = [sock.user?.id, sock.user?.lid].filter(Boolean).map(norm);
   return {
-    meta,
-    pengirimAdmin: Boolean(m.key.fromMe) || pengirim.some((x) => admin.includes(x)),
-    botAdmin: aku.some((x) => admin.includes(x)),
+    meta, adminIds, akuIds,
+    pengirimAdmin: Boolean(m?.key?.fromMe) || pengirim.some((x) => adminIds.includes(x)),
+    botAdmin: akuIds.some((x) => adminIds.includes(x)),
   };
+}
+// Siapa yang dimaksud: @mention, pesan yang di-reply, atau nomor yang diketik
+function targetDari(isi, arg) {
+  const c = isi?.extendedTextMessage?.contextInfo;
+  if (c?.mentionedJid?.[0]) return c.mentionedJid[0];
+  if (c?.participant && c?.stanzaId) return c.participant;
+  const d = (arg || '').replace(/\D/g, '');
+  return d.length >= 8 ? d + '@s.whatsapp.net' : null;
 }
 
 // ---------- konten seru ----------
@@ -386,6 +406,8 @@ const KHODAM = [
   ['Nasi Padang Dua Bungkus', 'rezeki selalu ngikut'],
   ['Cicak Sakti Mandraguna', 'diam-diam merayap, tahu-tahu sukses'],
   ['Kambing Hitam Nasional', 'sering disalahkan, padahal nggak ngapa-ngapain'],
+  ['Kura-kura Ninja Shopee', 'paket datang tiap hari, dompet menangis'],
+  ['Semut Rangrang Overthinking', 'kecil tapi mikirnya jauh'],
 ];
 const TRUTH = [
   'Hal paling memalukan yang pernah kamu lakukan di depan gebetan?',
@@ -396,38 +418,44 @@ const TRUTH = [
   'Apa kebiasaan anehmu yang cuma kamu yang tahu?',
   'Siapa di grup ini yang menurutmu paling lucu, dan kenapa?',
   'Apa hal yang kamu sesali bulan ini?',
+  'Kapan terakhir kali kamu nangis, dan gara-gara apa?',
+  'Aplikasi apa yang paling bikin kamu lupa waktu?',
 ];
 const DARE = [
   'Kirim voice note nyanyi reff lagu apa saja, 10 detik!',
   'Ganti foto profil jadi foto jelek kamu selama 1 jam.',
-  'Chat orang ke-3 di kontakmu dengan kata "kangen" (lalu jelaskan).',
   'Kirim selfie ekspresi paling aneh ke grup.',
   'Tulis pantun cinta untuk orang di atas pesanmu.',
   'Ketik pesan berikutnya hanya pakai emoji selama 5 menit.',
   'Kirim stiker paling random yang kamu punya.',
   'Bilang "aku ganteng/cantik banget" lewat voice note.',
+  'Ceritakan lelucon terburuk yang kamu tahu.',
+  'Tirukan suara hewan pilihan grup lewat voice note.',
 ];
 const SLOT = ['🍒', '🍋', '🍉', '⭐', '7️⃣', '🍇'];
-const JAWAB = ['Iya banget 🔥', 'Nggak dulu deh', 'Mungkin', 'Coba tanya lagi nanti', 'Pasti dong!', 'Hmm kayaknya nggak', '50:50 sih', 'Bisa jadi... 👀'];
+const JAWAB = ['Iya banget 🔥', 'Nggak dulu deh', 'Mungkin', 'Coba tanya lagi nanti', 'Pasti dong!', 'Hmm kayaknya nggak', '50:50 sih', 'Bisa jadi... 👀', 'Jelas nggak 😂', 'Percaya aja sama prosesnya'];
 const SUIT = { batu: '🪨', gunting: '✂️', kertas: '📄' };
 const MENANG = { batu: 'gunting', gunting: 'kertas', kertas: 'batu' };
+const BAHASA_TTS = new Set(['id', 'en', 'ja', 'ko', 'ar', 'es', 'fr', 'de', 'ms', 'hi', 'th']);
 
 // ---------- pengingat ----------
 let sockAktif = null;
-const terjadwal = new Set();
+const timers = new Map(); // id pengingat -> timer
 function jadwalkan(item) {
-  if (terjadwal.has(item.id)) return;
-  terjadwal.add(item.id);
+  if (timers.has(item.id)) return;
   const jalan = async () => {
     try {
       if (!sockAktif) throw new Error('belum tersambung');
       await sockAktif.sendMessage(item.jid, { text: `⏰ *Pengingat*\n${item.teks}` });
-    } catch { return setTimeout(jalan, 10000); }
-    const i = pengingat.findIndex((x) => x.id === item.id);
-    if (i >= 0) { pengingat.splice(i, 1); tulis('pengingat', pengingat); }
-    terjadwal.delete(item.id);
+    } catch { timers.set(item.id, setTimeout(jalan, 10000)); return; }
+    batalkan(item.id);
   };
-  setTimeout(jalan, Math.min(Math.max(0, item.waktu - Date.now()), 2 ** 31 - 1));
+  timers.set(item.id, setTimeout(jalan, Math.min(Math.max(0, item.waktu - Date.now()), 2 ** 31 - 1)));
+}
+function batalkan(id) {
+  clearTimeout(timers.get(id)); timers.delete(id);
+  const i = pengingat.findIndex((x) => x.id === id);
+  if (i >= 0) { pengingat.splice(i, 1); tulis('pengingat', pengingat); }
 }
 pengingat.forEach(jadwalkan);
 
@@ -453,47 +481,50 @@ async function tanyaAI(pertanyaan) {
 
 // ---------- bot ----------
 const tebakan = new Map(); // id chat -> { angka, sisa }
-const musikTerakhir = new Map();
 let aktif = 0;
 
 const MENU =
 `*BOT KEREN* ✨
 
 *📥 Unduh*
-!dl <link> - video (TikTok, IG, YouTube, FB, X, dll)
+!dl <link> - video (TikTok, IG, FB, X, dll)
 !mp3 <link> - ambil suaranya jadi MP3
-!music <link / judul> - putar musik (YouTube, Spotify, atau ketik judul)
 !tomp3 - reply video/VN, jadikan MP3
-
-*🎧 Playlist*
-!fav | !playlist | !putar <no> | !hapusfav <no>
+!short <link> - pendekkan link
 
 *🖼️ Stiker & foto*
 !stiker - foto/video jadi stiker
-!brat <teks> - stiker teks gaya brat (putih)
-!bratijo <teks> - stiker brat hijau
-!gambar - stiker/foto/video sekali lihat jadi biasa (alias !vo)
+!brat <teks> | !bratijo <teks> - stiker teks gaya brat
+!gambar (alias !vo) - stiker/foto/video sekali lihat jadi biasa
 !unduh - kirim foto sebagai file kualitas asli
 !hapus - hapus media sekali lihat yang tersimpan
 
 *🎲 Seru-seruan*
 !khodam <nama> | !jodoh <nama> & <nama> | !rate <apa saja>
-!apakah <tanya> | !kapan <tanya>
-!truth | !dare | !suit batu/gunting/kertas
-!tebak (main tebak angka) | !slot | !dadu | !koin | !acak a,b,c
+!apakah <tanya> | !kapan <tanya> | !truth | !dare
+!suit <batu/gunting/kertas> | !tebak | !slot | !dadu | !koin | !acak a,b,c
+!polling Pertanyaan | opsi 1 | opsi 2
 
 *🛠️ Berguna*
 !ai <tanya> - tanya AI (perlu kunci API)
-!cuaca [kota] | !ingatkan 10m minum obat
-!qr <teks/link> - bikin kode QR | !qr wifi <nama> <sandi>
-!bacaqr - reply foto QR, bot bacakan isinya
-!hitung 12*(3+4) | !ping | !waktu | !cek
+!tr <kode bahasa> <teks> - terjemahan (contoh: !tr en selamat pagi)
+!wiki <kata> | !cuaca [kota] | !sholat [kota]
+!kurs [jumlah] <dari> [ke] (contoh: !kurs 10 usd)
+!tts [bahasa] <teks> - teks jadi suara
+!qr <teks/link> | !qr wifi <nama> <sandi> | !bacaqr
+!hitung 12*(3+4) | !patungan <total> <orang> | !pass [panjang]
+!catat <teks> | !catatan | !hapuscatat <no/semua>
+!ingatkan 10m minum obat | !pengingat | !batalingat <no>
+!ping | !waktu | !cek
 
 *👥 Grup (admin)*
-!mute [menit] | !unmute | !tagall [pesan] | !hidetag <pesan> | !senyap | !aktif
+!mute [menit] | !unmute | !tagall [pesan] | !hidetag <pesan>
+!kick @orang | !promote @orang | !demote @orang | !linkgrup | !infogrup
+!antilink on/off | !welcome on/off | !senyap | !aktif
 
 *💰 Tabungan*
 !masuk <jumlah> [ket] | !keluar <jumlah> [ket] | !saldo | !riwayat
+!undo (batalkan catatan terakhir) | !resetsaldo ya
 Contoh: !masuk 50rb gaji, !keluar 1,5jt sewa`;
 
 async function mulai() {
@@ -524,19 +555,39 @@ async function mulai() {
     }
   });
 
+  // Sambutan anggota baru
+  sock.ev.on('group-participants.update', async ({ id, participants, action }) => {
+    try {
+      if (action !== 'add' || !welcome.has(id) || senyap.has(id)) return;
+      const ids = (participants || []).map((x) => (typeof x === 'string' ? x : x?.id)).filter(Boolean);
+      if (!ids.length) return;
+      const nama = (await sock.groupMetadata(id).catch(() => null))?.subject || 'grup ini';
+      await sock.sendMessage(id, {
+        text: `Selamat datang ${ids.map((x) => '@' + norm(x)).join(' ')} di *${nama}*! 🎉\nJangan lupa baca deskripsi grup ya. Ketik !menu kalau butuh bantuan bot.`,
+        mentions: ids,
+      });
+    } catch (e) { console.log('Gagal kirim sambutan:', e?.message || e); }
+  });
+
   // Simpan media sekali lihat (foto/video/vn) ke folder tersimpan
   async function simpanSekali(m, isi) {
     const jenis = jenisDari(isi);
     if (!jenis || jenis === 'stiker') return;
-    const buf = await unduh(sock, m);
+    const buf = await unduhMedia(sock, m, isi);
     const ext = { gambar: 'jpg', video: 'mp4', audio: 'ogg' }[jenis];
     const file = `${SIMPAN}/${Date.now()}_${m.key.id}.${ext}`;
     fs.writeFileSync(file, buf);
     const item = { file, jenis };
     sekaliIdx.cache[m.key.id] = item;
     sekaliIdx.terakhir[m.key.remoteJid] = item;
+    sekaliIdx.urutan.push(m.key.id);
+    while (sekaliIdx.urutan.length > MAKS_SEKALI_LIHAT) { // buang yang paling lama
+      const lama = sekaliIdx.urutan.shift();
+      hapus(sekaliIdx.cache[lama]?.file);
+      delete sekaliIdx.cache[lama];
+    }
     simpanIdx();
-    console.log(`Sekali lihat (${jenis}) tersimpan:`, path.basename(file));
+    console.log(`Sekali lihat (${jenis}) tersimpan:`, path.basename(file), `${(buf.length / 1024).toFixed(0)} KB`);
   }
   const bacaItem = (item) =>
     item && fs.existsSync(item.file) ? { jenis: item.jenis, buf: fs.readFileSync(item.file) } : null;
@@ -544,19 +595,20 @@ async function mulai() {
   // Cari media: di pesan ini, di pesan yang di-reply, atau media sekali lihat terakhir
   async function ambilMedia(m, isi) {
     const langsung = jenisDari(isi);
-    if (langsung) return { jenis: langsung, buf: await unduh(sock, m) };
+    if (langsung) return { jenis: langsung, buf: await unduhMedia(sock, m, isi) };
 
     const ctx = isi?.extendedTextMessage?.contextInfo;
     if (ctx?.stanzaId) {
       const dariCache = bacaItem(sekaliIdx.cache[ctx.stanzaId]);
       if (dariCache) return dariCache;
-      const jenis = jenisDari(buka(ctx.quotedMessage));
+      const kutip = buka(ctx.quotedMessage);
+      const jenis = jenisDari(kutip);
       if (jenis) {
         try {
-          const buf = await unduh(sock, {
+          const buf = await unduhMedia(sock, {
             key: { remoteJid: m.key.remoteJid, id: ctx.stanzaId, participant: ctx.participant },
             message: ctx.quotedMessage,
-          });
+          }, kutip);
           return { jenis, buf };
         } catch (e) { console.log('Gagal unduh media yang di-reply:', e?.message || e); }
       }
@@ -564,38 +616,70 @@ async function mulai() {
     return bacaItem(sekaliIdx.terakhir[m.key.remoteJid]);
   }
 
+  const sudahResend = new Set();
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify') return;
     for (const m of messages) {
       try {
-        if (!m.message) continue;
-        const jid = m.key.remoteJid;
+        const jid = m.key?.remoteJid;
         if (!jid || jid === 'status@broadcast') continue;
+
+        // Pesan yang belum bisa dibuka ("Menunggu pesan ini"): minta kirim ulang dari HP (sekali per pesan)
+        if (!m.message) {
+          if (m.messageStubType === 2 && !m.key.fromMe && !sudahResend.has(m.key.id)) {
+            sudahResend.add(m.key.id);
+            infoSekali.tertunda++;
+            console.log('Pesan belum bisa dibuka, meminta kirim ulang:', m.key.id);
+            try { if (typeof sock.requestPlaceholderResend === 'function') await sock.requestPlaceholderResend(m.key); } catch {}
+          }
+          continue;
+        }
         const { isi, sekali } = bukaInfo(m.message);
 
         // Simpan otomatis media sekali lihat yang masuk (error-nya tidak ikut dikirim ke chat)
         if (!m.key.fromMe && sekali) {
-          try { await simpanSekali(m, isi); }
-          catch (e) { console.log('Gagal menyimpan media sekali lihat:', e?.message || e); }
+          infoSekali.masuk++;
+          try { await simpanSekali(m, isi); infoSekali.tersimpan++; }
+          catch (e) {
+            infoSekali.gagal++; infoSekali.galat = String(e?.message || e);
+            console.log('Gagal menyimpan media sekali lihat:', infoSekali.galat);
+          }
         }
 
         const teksAsli = (
           isi?.conversation || isi?.extendedTextMessage?.text || isi?.imageMessage?.caption || isi?.videoMessage?.caption || ''
         ).trim();
+        const grup = jid.endsWith('@g.us');
+
+        // Anti-link grup WhatsApp
+        if (grup && !m.key.fromMe && antilink.has(jid) && /chat\.whatsapp\.com\//i.test(teksAsli)) {
+          const g = await infoGrup(sock, jid, m);
+          if (!g.pengirimAdmin && g.botAdmin) {
+            await sock.sendMessage(jid, { delete: m.key });
+            const pengirim = m.key.participant;
+            await sock.sendMessage(jid, {
+              text: `Link grup tidak diizinkan di sini${pengirim ? ', @' + norm(pengirim) : ''}.`,
+              mentions: pengirim ? [pengirim] : [],
+            });
+            continue;
+          }
+        }
+
         if (!teksAsli.startsWith('!')) continue;
         if (!IZIN_SEMUA && !m.key.fromMe) continue;
 
         const [kata, ...sisa] = teksAsli.split(/\s+/);
         const cmd = kata.slice(1).toLowerCase();
         let arg = sisa.join(' ').trim();
-        // Kalau argumen kosong, ambil dari pesan yang di-reply (misalnya link)
-        if (!arg) {
+        // Teks dari pesan yang di-reply (misalnya link atau kalimat)
+        const kutipTeks = (() => {
           const q = buka(isi?.extendedTextMessage?.contextInfo?.quotedMessage);
-          arg = (q?.conversation || q?.extendedTextMessage?.text || q?.imageMessage?.caption || '').trim();
-        }
+          return (q?.conversation || q?.extendedTextMessage?.text || q?.imageMessage?.caption || q?.videoMessage?.caption || '').trim();
+        })();
+        if (!arg) arg = kutipTeks;
 
-        const grup = jid.endsWith('@g.us');
         const kirim = (t, extra = {}) => sock.sendMessage(jid, { text: t, ...extra }, { quoted: m });
+        const kunci = `${jid}|${cmd}|${arg.toLowerCase()}`;
 
         // Mode senyap
         if (senyap.has(jid) && cmd !== 'aktif') continue;
@@ -615,10 +699,16 @@ async function mulai() {
               `*Status bot*\nyt-dlp: ${YTDLP ? 'ada (' + versi + ')' : 'TIDAK ADA, jalankan bash setup.sh'}\n` +
               `ffmpeg: ${FFMPEG ? 'ada' : 'TIDAK ADA, jalankan bash setup.sh'}\n` +
               `cookies.txt: ${fs.existsSync(COOKIES) ? 'ada' : 'tidak ada (hanya perlu untuk YouTube)'}\n` +
-              `Media sekali lihat tersimpan: ${Object.keys(sekaliIdx.cache).length}\n` +
-              `Fitur !ai: ${process.env.ANTHROPIC_API_KEY ? 'aktif' : 'belum aktif'}`);
+              `Fitur !ai: ${process.env.ANTHROPIC_API_KEY ? 'aktif' : 'belum aktif'}\n\n` +
+              `*Media sekali lihat*\nTersimpan sekarang: ${Object.keys(sekaliIdx.cache).length}\n` +
+              `Sejak bot menyala: masuk ${infoSekali.masuk}, berhasil ${infoSekali.tersimpan}, gagal ${infoSekali.gagal}, tertunda ${infoSekali.tertunda}` +
+              (infoSekali.galat ? `\nGalat terakhir: ${infoSekali.galat}` : ''));
             break;
           }
+
+          // ===== MUSIK (sudah dihapus) =====
+          case 'music': case 'play': case 'lagu': case 'putar': case 'fav': case 'playlist': case 'hapusfav':
+            await kirim('Fitur musik sudah dihapus. Untuk ambil suara dari link TikTok/Instagram/dll, pakai !mp3 <link>.'); break;
 
           // ===== UNDUH VIDEO =====
           case 'dl': case 'video': case 'tiktok': case 'tt': case 'ig': case 'instagram':
@@ -633,38 +723,27 @@ async function mulai() {
               if (hasil.fotos) { // TikTok berupa slide foto
                 for (const [i, u] of hasil.fotos.entries())
                   await sock.sendMessage(jid, { image: { url: mutlak(u) }, caption: i === 0 ? hasil.judul : '' }, { quoted: m });
-                break;
+              } else {
+                const ukuran = fs.statSync(hasil.file).size / 1048576;
+                if (ukuran > MAKS_MB) throw new Error('File terlalu besar.');
+                const pesan = ukuran > 60
+                  ? { document: { url: hasil.file }, mimetype: 'video/mp4', fileName: `${hasil.judul.slice(0, 60)}.mp4` }
+                  : { video: { url: hasil.file }, caption: hasil.judul };
+                await sock.sendMessage(jid, pesan, { quoted: m });
               }
-              const ukuran = fs.statSync(hasil.file).size / 1048576;
-              if (ukuran > MAKS_MB) throw new Error('File terlalu besar.');
-              const pesan = ukuran > 60
-                ? { document: { url: hasil.file }, mimetype: 'video/mp4', fileName: `${hasil.judul.slice(0, 60)}.mp4` }
-                : { video: { url: hasil.file }, caption: hasil.judul };
-              await sock.sendMessage(jid, pesan, { quoted: m });
             } finally { aktif--; hapus(hasil?.file); }
             break;
           }
 
-          // ===== UNDUH SUARA / MUSIK =====
-          case 'mp3': case 'audio': case 'ytmp3': case 'music': case 'play': case 'lagu': case 'putar': {
-            let sumber = arg;
-            if (cmd === 'putar') {
-              const daftar = favorit[jid] || [];
-              const no = parseInt(arg, 10);
-              if (!no || !daftar[no - 1]) { await kirim('Pilih nomor dari !playlist. Contoh: !putar 1'); break; }
-              sumber = daftar[no - 1].sumber;
-            }
-            if (!sumber) { await kirim('Kirim link atau judul lagu.\nContoh: !music https://youtu.be/xxxx\natau: !music payung teduh akad'); break; }
-            if ((cmd === 'mp3' || cmd === 'audio' || cmd === 'ytmp3') && !urlAman(sumber)) { await kirim('Kirim link yang benar. Untuk cari judul, pakai !music.'); break; }
+          // ===== AMBIL SUARA =====
+          case 'mp3': case 'audio': case 'ytmp3': {
+            if (!urlAman(arg)) { await kirim('Kirim link yang benar. Contoh: !mp3 https://vt.tiktok.com/xxxx'); break; }
             if (aktif >= MAKS_BERSAMAAN) { await kirim('Bot sedang sibuk, coba lagi sebentar.'); break; }
             aktif++;
             let hasil;
             try {
-              await kirim('Mencari dan mengunduh lagu... 🎧');
-              const final = /^ytsearch1:/.test(sumber) ? sumber : await sumberMusik(sumber);
-              hasil = await ambil(final, true);
-              musikTerakhir.set(jid, { judul: hasil.judul, sumber: hasil.link || final });
-              await kirim(`${hasil.judul}${hasil.durasi ? '\nDurasi: ' + hasil.durasi : ''}\nKetik !fav untuk simpan ke playlist.`);
+              await kirim('Mengambil suara... 🎧');
+              hasil = await ambil(arg, true);
               await sock.sendMessage(jid, {
                 audio: { url: hasil.file }, mimetype: 'audio/mpeg', fileName: `${hasil.judul.slice(0, 60)}.mp3`,
               }, { quoted: m });
@@ -682,30 +761,12 @@ async function mulai() {
             } finally { hapus(masuk, keluar); }
             break;
           }
-
-          // ===== PLAYLIST =====
-          case 'fav': {
-            const t = musikTerakhir.get(jid);
-            if (!t) { await kirim('Belum ada lagu. Putar dulu dengan !music.'); break; }
-            favorit[jid] = favorit[jid] || [];
-            if (favorit[jid].some((x) => x.sumber === t.sumber)) { await kirim('Lagu itu sudah ada di playlist.'); break; }
-            favorit[jid].push(t); tulis('favorit', favorit);
-            await kirim(`Ditambahkan ke playlist (no ${favorit[jid].length}): ${t.judul}`);
-            break;
-          }
-          case 'playlist': {
-            const daftar = favorit[jid] || [];
-            await kirim(daftar.length
-              ? 'Playlist:\n' + daftar.map((x, i) => `${i + 1}. ${x.judul}`).join('\n') + '\n\nPutar: !putar <no>'
-              : 'Playlist kosong. Putar lagu dengan !music lalu ketik !fav.');
-            break;
-          }
-          case 'hapusfav': {
-            const daftar = favorit[jid] || [];
-            const no = parseInt(arg, 10);
-            if (!no || !daftar[no - 1]) { await kirim('Contoh: !hapusfav 2'); break; }
-            const [dibuang] = daftar.splice(no - 1, 1); tulis('favorit', favorit);
-            await kirim('Dihapus: ' + dibuang.judul);
+          case 'short': case 'shortlink': {
+            if (!urlAman(arg)) { await kirim('Contoh: !short https://link-yang-panjang.com/abc'); break; }
+            const r = await fetch('https://is.gd/create.php?format=simple&url=' + encodeURIComponent(arg),
+              { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(20000) });
+            const t = (await r.text()).trim();
+            await kirim(r.ok && /^https?:/i.test(t) ? `Link pendek: ${t}` : 'Gagal memendekkan link itu.');
             break;
           }
 
@@ -725,9 +786,9 @@ async function mulai() {
           }
           case 'gambar': case 'toimg': case 'vo': case 'buka': {
             const md = await ambilMedia(m, isi);
-            if (!md) { await kirim('Reply stiker/foto/video sekali lihat dengan perintah ini.'); break; }
+            if (!md) { await kirim('Belum ada media yang tersimpan. Reply stiker/foto/video sekali lihat dengan perintah ini. Cek !cek kalau media sekali lihat tidak tertangkap.'); break; }
             if (md.jenis === 'stiker') await sock.sendMessage(jid, { image: await sharp(md.buf).png().toBuffer() }, { quoted: m });
-            else if (md.jenis === 'video') await sock.sendMessage(jid, { video: md.buf }, { quoted: m });
+            else if (md.jenis === 'video') await sock.sendMessage(jid, { video: md.buf, mimetype: 'video/mp4' }, { quoted: m });
             else if (md.jenis === 'audio') await sock.sendMessage(jid, { audio: md.buf, mimetype: 'audio/ogg; codecs=opus', ptt: true }, { quoted: m });
             else await sock.sendMessage(jid, { image: md.buf }, { quoted: m });
             break;
@@ -740,16 +801,19 @@ async function mulai() {
           }
           case 'hapus': {
             for (const f of fs.readdirSync(SIMPAN)) hapus(`${SIMPAN}/${f}`);
-            sekaliIdx.cache = {}; sekaliIdx.terakhir = {}; simpanIdx();
+            sekaliIdx.cache = {}; sekaliIdx.terakhir = {}; sekaliIdx.urutan = []; simpanIdx();
             await kirim('Media sekali lihat yang tersimpan sudah dihapus.');
             break;
           }
 
           // ===== GRUP =====
-          case 'mute': case 'unmute': case 'tagall': case 'hidetag': case 'senyap': case 'aktif': {
+          case 'mute': case 'unmute': case 'tagall': case 'hidetag': case 'senyap': case 'aktif':
+          case 'kick': case 'promote': case 'demote': case 'linkgrup': case 'infogrup':
+          case 'antilink': case 'welcome': {
             if (!grup) { await kirim('Perintah ini hanya untuk grup.'); break; }
             const g = await infoGrup(sock, jid, m);
             if (!g.pengirimAdmin) { await kirim('Hanya admin grup yang bisa memakai perintah ini.'); break; }
+            const butuhBotAdmin = async () => { if (!g.botAdmin) { await kirim('Jadikan nomor bot sebagai admin dulu.'); return true; } return false; };
 
             if (cmd === 'senyap') {
               senyap.add(jid); tulis('senyap', [...senyap]);
@@ -758,7 +822,7 @@ async function mulai() {
               senyap.delete(jid); tulis('senyap', [...senyap]);
               await kirim('Bot aktif lagi.');
             } else if (cmd === 'mute' || cmd === 'unmute') {
-              if (!g.botAdmin) { await kirim('Jadikan nomor bot sebagai admin dulu.'); break; }
+              if (await butuhBotAdmin()) break;
               if (cmd === 'mute') {
                 await sock.groupSettingUpdate(jid, 'announcement');
                 const menit = parseInt(arg, 10);
@@ -772,8 +836,8 @@ async function mulai() {
                 await sock.groupSettingUpdate(jid, 'not_announcement');
                 await kirim('Grup dibuka. Semua anggota bisa kirim pesan.');
               }
-            } else {
-              const ids = g.meta.participants.map((p) => p.id);
+            } else if (cmd === 'tagall' || cmd === 'hidetag') {
+              const ids = g.meta.participants.map((x) => x.id);
               if (cmd === 'tagall') {
                 const daftar = ids.map((id) => '@' + norm(id)).join(' ');
                 await kirim((arg ? arg + '\n\n' : 'Perhatian semua!\n\n') + daftar, { mentions: ids });
@@ -781,6 +845,40 @@ async function mulai() {
                 if (!arg) { await kirim('Contoh: !hidetag rapat jam 8'); break; }
                 await kirim(arg, { mentions: ids });
               }
+            } else if (cmd === 'kick' || cmd === 'promote' || cmd === 'demote') {
+              if (await butuhBotAdmin()) break;
+              const target = targetDari(isi, sisa.join(' '));
+              if (!target) { await kirim(`Tandai orangnya atau reply pesannya. Contoh: !${cmd} @nama`); break; }
+              const tn = norm(target);
+              if (g.akuIds.includes(tn)) { await kirim('Itu nomor bot sendiri 😅'); break; }
+              if (cmd === 'kick' && g.adminIds.includes(tn)) { await kirim('Dia admin. Turunkan dulu jabatannya dengan !demote.'); break; }
+              if (cmd === 'promote' && g.adminIds.includes(tn)) { await kirim('Dia sudah admin.'); break; }
+              if (cmd === 'demote' && !g.adminIds.includes(tn)) { await kirim('Dia bukan admin.'); break; }
+              const aksi = { kick: 'remove', promote: 'promote', demote: 'demote' }[cmd];
+              const res = await sock.groupParticipantsUpdate(jid, [target], aksi);
+              const status = String(res?.[0]?.status ?? '200');
+              await kirim(status === '200'
+                ? { kick: 'Sudah dikeluarkan dari grup.', promote: 'Sekarang jadi admin.', demote: 'Sekarang bukan admin lagi.' }[cmd]
+                : `Gagal (kode ${status}). Pastikan orangnya masih ada di grup.`);
+            } else if (cmd === 'linkgrup') {
+              if (await butuhBotAdmin()) break;
+              await kirim('https://chat.whatsapp.com/' + await sock.groupInviteCode(jid));
+            } else if (cmd === 'infogrup') {
+              const adm = g.meta.participants.filter((x) => x.admin).length;
+              const dibuat = g.meta.creation ? new Date(g.meta.creation * 1000).toLocaleDateString('id-ID', { timeZone: 'Asia/Jakarta', dateStyle: 'long' }) : '-';
+              await kirim(`*${g.meta.subject}*\nAnggota: ${g.meta.participants.length} (admin ${adm})\nDibuat: ${dibuat}` +
+                (g.meta.desc ? `\n\nDeskripsi:\n${String(g.meta.desc).slice(0, 500)}` : '') +
+                `\n\nAnti-link: ${antilink.has(jid) ? 'aktif' : 'mati'} | Sambutan: ${welcome.has(jid) ? 'aktif' : 'mati'}`);
+            } else { // antilink / welcome
+              const set = cmd === 'antilink' ? antilink : welcome;
+              const nama = cmd === 'antilink' ? 'Anti-link' : 'Sambutan anggota baru';
+              const pilih = arg.toLowerCase();
+              if (pilih !== 'on' && pilih !== 'off') { await kirim(`Contoh: !${cmd} on  atau  !${cmd} off\nSaat ini: ${set.has(jid) ? 'aktif' : 'mati'}`); break; }
+              if (pilih === 'on' && cmd === 'antilink' && await butuhBotAdmin()) break;
+              if (pilih === 'on') set.add(jid); else set.delete(jid);
+              simpanGrup();
+              await kirim(`${nama} ${pilih === 'on' ? 'diaktifkan' : 'dimatikan'}.` +
+                (pilih === 'on' && cmd === 'antilink' ? '\nPesan berisi link grup WhatsApp dari non-admin akan dihapus.' : ''));
             }
             break;
           }
@@ -812,11 +910,41 @@ async function mulai() {
               : 'Belum ada catatan.');
             break;
           }
+          case 'undo': {
+            const d = tabungan[jid] || [];
+            if (!d.length) { await kirim('Belum ada catatan untuk dibatalkan.'); break; }
+            const x = d.pop(); tulis('tabungan', tabungan);
+            await kirim(`Dibatalkan: ${x.jenis === 'masuk' ? '+' : '-'}${rupiah(x.jumlah)} ${x.ket}`.trim());
+            break;
+          }
+          case 'resetsaldo': {
+            if (arg.toLowerCase() !== 'ya') { await kirim('Ini menghapus SEMUA catatan tabungan di chat ini. Yakin? Ketik: !resetsaldo ya'); break; }
+            delete tabungan[jid]; tulis('tabungan', tabungan);
+            await kirim('Semua catatan tabungan di chat ini sudah dihapus.');
+            break;
+          }
 
           // ===== BERGUNA =====
           case 'hitung':
             if (!arg) { await kirim('Contoh: !hitung 12*(3+4)'); break; }
             await kirim(`${arg} = ${hitung(arg)}`); break;
+          case 'patungan': case 'bagi': {
+            const [total, orang] = arg.split(/\s+/);
+            const t = parseUang(total), n = parseInt(orang, 10);
+            if (!t || !n || n < 2 || n > 200) { await kirim('Contoh: !patungan 150rb 4  (total 150 ribu, dibagi 4 orang)'); break; }
+            const per = Math.ceil(t / n);
+            await kirim(`🧾 Total ${rupiah(t)} dibagi ${n} orang\nMasing-masing: *${rupiah(per)}*` +
+              (per * n !== t ? `\n(dibulatkan ke atas, total terkumpul ${rupiah(per * n)})` : ''));
+            break;
+          }
+          case 'pass': case 'password': {
+            const n = Math.min(64, Math.max(8, parseInt(arg, 10) || 16));
+            const huruf = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%&*?';
+            let s = '';
+            for (let i = 0; i < n; i++) s += huruf[crypto.randomInt(huruf.length)];
+            await kirim(`🔐 Password acak (${n} karakter):\n${s}\n\nSaran: minta lewat chat pribadi ke bot, jangan di grup.`);
+            break;
+          }
           case 'qr': {
             if (!arg) {
               await kirim('*Apa itu !qr?*\nMengubah teks atau link jadi gambar kode QR yang bisa discan kamera HP.\n\n' +
@@ -847,15 +975,110 @@ async function mulai() {
             await kirim(r.ok && t && !/unknown location/i.test(t) ? t : `Kota "${kota}" tidak ditemukan.`);
             break;
           }
+          case 'sholat': case 'salat': case 'jadwalsholat': {
+            const kota = arg || KOTA_BAWAAN;
+            const j = await ambilJSON(`https://api.aladhan.com/v1/timingsByCity?city=${encodeURIComponent(kota)}&country=Indonesia&method=20`);
+            const t = j?.data?.timings;
+            if (j.code !== 200 || !t) { await kirim(`Jadwal untuk "${kota}" tidak ditemukan.`); break; }
+            const w = (k) => String(t[k]).split(' ')[0];
+            await kirim(`🕌 Jadwal sholat ${kota}\n${j.data.date?.readable || ''}\nSubuh: ${w('Fajr')}\nTerbit: ${w('Sunrise')}\nDzuhur: ${w('Dhuhr')}\nAshar: ${w('Asr')}\nMaghrib: ${w('Maghrib')}\nIsya: ${w('Isha')}`);
+            break;
+          }
+          case 'kurs': {
+            const t = arg.split(/\s+/).filter(Boolean);
+            let jumlah = 1;
+            if (t.length && /^[\d.,]+$/.test(t[0])) jumlah = angkaBebas(t.shift());
+            const dari = (t[0] || '').toUpperCase(), ke = (t[1] || 'IDR').toUpperCase();
+            if (!(jumlah > 0) || !/^[A-Z]{3}$/.test(dari) || !/^[A-Z]{3}$/.test(ke)) { await kirim('Contoh: !kurs 10 usd  atau  !kurs 100 usd jpy'); break; }
+            const j = await ambilJSON('https://open.er-api.com/v6/latest/' + dari);
+            const rate = j?.rates?.[ke];
+            if (j.result !== 'success' || !rate) { await kirim('Mata uang tidak dikenal. Pakai kode 3 huruf, misalnya USD, EUR, JPY, SGD.'); break; }
+            const f = (n) => n.toLocaleString('id-ID', { maximumFractionDigits: 2 });
+            await kirim(`💱 ${f(jumlah)} ${dari} = *${f(jumlah * rate)} ${ke}*\n(kurs tengah, bisa berbeda dengan kurs bank)`);
+            break;
+          }
+          case 'tr': case 'translate': case 'terjemah': {
+            const bhs = (sisa[0] || '').toLowerCase();
+            const teks = (sisa.slice(1).join(' ') || kutipTeks).slice(0, 500);
+            if (!/^[a-z]{2}(-[a-z]{2})?$/.test(bhs) || !teks) { await kirim('Contoh: !tr en selamat pagi\n(en = Inggris, id = Indonesia, ja = Jepang, ko = Korea, ar = Arab). Bisa juga reply pesan: !tr id'); break; }
+            const cobaan = [`autodetect|${bhs}`, `${bhs === 'id' ? 'en' : 'id'}|${bhs}`];
+            let hasil = '';
+            for (const pasang of cobaan) {
+              const j = await ambilJSON(`https://api.mymemory.translated.net/get?q=${encodeURIComponent(teks)}&langpair=${encodeURIComponent(pasang)}`).catch(() => null);
+              const tt = j?.responseData?.translatedText;
+              if (j && Number(j.responseStatus) === 200 && tt && !/INVALID|QUERY LENGTH/i.test(tt)) { hasil = tt; break; }
+            }
+            await kirim(hasil ? `🌐 ${hasil}` : 'Gagal menerjemahkan. Cek kode bahasanya dan coba lagi.');
+            break;
+          }
+          case 'wiki': {
+            if (!arg) { await kirim('Contoh: !wiki Candi Borobudur'); break; }
+            const cari = await ambilJSON(`https://id.wikipedia.org/w/api.php?action=opensearch&limit=1&format=json&search=${encodeURIComponent(arg)}`);
+            const judul = cari?.[1]?.[0];
+            if (!judul) { await kirim(`"${arg}" tidak ditemukan di Wikipedia.`); break; }
+            const s = await ambilJSON('https://id.wikipedia.org/api/rest_v1/page/summary/' + encodeURIComponent(judul.replace(/ /g, '_')));
+            const ringkas = String(s.extract || '').slice(0, 700);
+            await kirim(`📚 *${s.title || judul}*\n${ringkas}${String(s.extract || '').length > 700 ? '...' : ''}\n\n${s.content_urls?.desktop?.page || ''}`.trim());
+            break;
+          }
+          case 'tts': {
+            let bhs = 'id', teks = arg;
+            if (BAHASA_TTS.has((sisa[0] || '').toLowerCase()) && sisa.length > 1) { bhs = sisa[0].toLowerCase(); teks = sisa.slice(1).join(' '); }
+            teks = teks.slice(0, 200);
+            if (!teks) { await kirim('Contoh: !tts halo semuanya  atau  !tts en good morning'); break; }
+            const r = await fetch(`https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${bhs}&q=${encodeURIComponent(teks)}`,
+              { headers: { 'user-agent': UA }, signal: AbortSignal.timeout(30000) });
+            const buf = Buffer.from(await r.arrayBuffer());
+            if (!r.ok || !buf.length) throw new Error('Layanan suara sedang tidak bisa dipakai');
+            await sock.sendMessage(jid, { audio: buf, mimetype: 'audio/mpeg' }, { quoted: m });
+            break;
+          }
+          case 'catat': {
+            if (!arg) { await kirim('Contoh: !catat beli beras 5 kg'); break; }
+            catatan[jid] = catatan[jid] || [];
+            catatan[jid].push({ t: Date.now(), teks: arg.slice(0, 500) });
+            tulis('catatan', catatan);
+            await kirim(`📝 Tercatat (no ${catatan[jid].length}). Lihat semua: !catatan`);
+            break;
+          }
+          case 'catatan': {
+            const d = catatan[jid] || [];
+            await kirim(d.length ? '📝 *Catatan*\n' + d.map((x, i) => `${i + 1}. ${x.teks}`).join('\n') + '\n\nHapus: !hapuscatat <no> atau !hapuscatat semua' : 'Belum ada catatan. Tambah dengan !catat <teks>.');
+            break;
+          }
+          case 'hapuscatat': {
+            const d = catatan[jid] || [];
+            if (arg.toLowerCase() === 'semua') { delete catatan[jid]; tulis('catatan', catatan); await kirim('Semua catatan dihapus.'); break; }
+            const no = parseInt(arg, 10);
+            if (!no || !d[no - 1]) { await kirim('Contoh: !hapuscatat 2  atau  !hapuscatat semua'); break; }
+            const [x] = d.splice(no - 1, 1); tulis('catatan', catatan);
+            await kirim('Dihapus: ' + x.teks);
+            break;
+          }
           case 'ingatkan': {
             const mm = arg.match(/^(\d+)\s*(detik|dtk|d|menit|mnt|m|jam|j)?\s+(.+)$/i);
             if (!mm) { await kirim('Contoh: !ingatkan 10m minum obat\nSatuan: d (detik), m (menit), j (jam). Maksimal 24 jam.'); break; }
             const satuan = (mm[2] || 'm').toLowerCase();
-            const detik = parseInt(mm[1], 10) * (/^(j|jam)$/.test(satuan) ? 3600 : /^(d|dtk|detik)$/.test(satuan) ? 1 : 60);
+            const jam = /^(j|jam)$/.test(satuan), dtk = /^(d|dtk|detik)$/.test(satuan);
+            const detik = parseInt(mm[1], 10) * (jam ? 3600 : dtk ? 1 : 60);
             if (detik < 1 || detik > 86400) { await kirim('Waktu pengingat 1 detik sampai 24 jam.'); break; }
-            const item = { id: idBaru(), jid, waktu: Date.now() + detik * 1000, teks: mm[3] };
+            const item = { id: idBaru(), jid, waktu: Date.now() + detik * 1000, teks: mm[3].slice(0, 300) };
             pengingat.push(item); tulis('pengingat', pengingat); jadwalkan(item);
-            await kirim(`Siap! Aku ingatkan ${mm[1]} ${/^(j|jam)$/.test(satuan) ? 'jam' : /^(d|dtk|detik)$/.test(satuan) ? 'detik' : 'menit'} lagi: ${mm[3]}`);
+            await kirim(`Siap! Aku ingatkan ${mm[1]} ${jam ? 'jam' : dtk ? 'detik' : 'menit'} lagi: ${item.teks}`);
+            break;
+          }
+          case 'pengingat': {
+            const d = pengingat.filter((x) => x.jid === jid);
+            await kirim(d.length ? '⏰ *Pengingat aktif*\n' + d.map((x, i) =>
+              `${i + 1}. ${new Date(x.waktu).toLocaleTimeString('id-ID', { timeZone: 'Asia/Jakarta', hour: '2-digit', minute: '2-digit' })} - ${x.teks}`).join('\n') + '\n\nBatalkan: !batalingat <no>' : 'Tidak ada pengingat aktif.');
+            break;
+          }
+          case 'batalingat': {
+            const d = pengingat.filter((x) => x.jid === jid);
+            const no = parseInt(arg, 10);
+            if (!no || !d[no - 1]) { await kirim('Contoh: !batalingat 1 (lihat nomor di !pengingat)'); break; }
+            batalkan(d[no - 1].id);
+            await kirim('Pengingat dibatalkan.');
             break;
           }
           case 'ai': case 'tanya': {
@@ -865,26 +1088,32 @@ async function mulai() {
             break;
           }
 
-          // ===== SERU-SERUAN =====
+          // ===== SERU-SERUAN (hasil selalu diacak ulang) =====
           case 'dadu':
-            await kirim('🎲 Dadu: ' + (1 + Math.floor(Math.random() * 6))); break;
+            await kirim('🎲 Dadu: ' + acakBeda(jid + '|dadu', () => 1 + Math.floor(Math.random() * 6))); break;
           case 'koin':
             await kirim(Math.random() < 0.5 ? '🪙 Angka' : '🪙 Gambar'); break;
           case 'acak': {
             const pilihan = arg.split(',').map((s) => s.trim()).filter(Boolean);
-            await kirim(pilihan.length > 1 ? 'Terpilih: ' + acakDari(pilihan) : 'Contoh: !acak nasi, mie, roti');
+            await kirim(pilihan.length > 1 ? 'Terpilih: ' + acakDari(pilihan, kunci) : 'Contoh: !acak nasi, mie, roti');
+            break;
+          }
+          case 'polling': case 'poll': {
+            const bagian = arg.split('|').map((s) => s.trim()).filter(Boolean);
+            if (bagian.length < 3 || bagian.length > 13) { await kirim('Contoh: !polling Makan di mana? | Warteg | Bakso | Geprek\n(2 sampai 12 pilihan)'); break; }
+            await sock.sendMessage(jid, { poll: { name: bagian[0].slice(0, 250), values: bagian.slice(1).map((s) => s.slice(0, 100)), selectableCount: 1 } });
             break;
           }
           case 'khodam': {
             if (!arg) { await kirim('Contoh: !khodam Budi'); break; }
-            const [nama, arti] = KHODAM[hash(arg) % KHODAM.length];
+            const [nama, arti] = KHODAM[acakBeda(kunci, () => Math.floor(Math.random() * KHODAM.length))];
             await kirim(`🔮 Khodam *${arg}* adalah:\n*${nama}*\n_${arti}_\n\n(Hiburan semata ya!)`);
             break;
           }
           case 'jodoh': {
             const dua = arg.split(/\s*(?:&|\+|\bdan\b|\bx\b)\s*/i).map((s) => s.trim()).filter(Boolean);
             if (dua.length < 2) { await kirim('Contoh: !jodoh Rani & Dimas'); break; }
-            const persen = hash([dua[0], dua[1]].map((s) => s.toLowerCase()).sort().join('|')) % 101;
+            const persen = acakBeda(kunci, () => Math.floor(Math.random() * 101));
             const komentar = persen >= 85 ? 'Cocok banget, tinggal tentuin tanggal! 💍' : persen >= 60 ? 'Lumayan, pantas diperjuangkan 💕'
               : persen >= 35 ? 'Biasa aja, butuh usaha lebih 😅' : 'Hmm... mungkin temenan dulu aja 🫠';
             await kirim(`💘 *${dua[0]}* x *${dua[1]}*\nKecocokan: *${persen}%*\n${komentar}`);
@@ -892,33 +1121,34 @@ async function mulai() {
           }
           case 'rate': {
             if (!arg) { await kirim('Contoh: !rate ketampananku'); break; }
-            await kirim(`⭐ Rating *${arg}*: *${hash(arg) % 101}/100*`);
+            await kirim(`⭐ Rating *${arg}*: *${acakBeda(kunci, () => Math.floor(Math.random() * 101))}/100*`);
             break;
           }
           case 'apakah': {
             if (!arg) { await kirim('Contoh: !apakah aku bakal sukses'); break; }
-            await kirim(`🎱 ${acakDari(JAWAB)}`);
+            await kirim(`🎱 ${acakDari(JAWAB, jid + '|apakah')}`);
             break;
           }
           case 'kapan': {
             if (!arg) { await kirim('Contoh: !kapan aku nikah'); break; }
             const n = 1 + Math.floor(Math.random() * 20);
-            await kirim(`🔮 ${acakDari([`${n} hari lagi`, `${n} minggu lagi`, `${n} bulan lagi`, `${n} tahun lagi`, 'Besok', 'Nunggu hujan duit dulu'])}`);
+            await kirim(`🔮 ${acakDari([`${n} hari lagi`, `${n} minggu lagi`, `${n} bulan lagi`, `${n} tahun lagi`, 'Besok', 'Nunggu hujan duit dulu'], jid + '|kapan')}`);
             break;
           }
           case 'truth':
-            await kirim('🫣 *Truth:* ' + acakDari(TRUTH)); break;
+            await kirim('🫣 *Truth:* ' + acakDari(TRUTH, jid + '|truth')); break;
           case 'dare':
-            await kirim('😈 *Dare:* ' + acakDari(DARE)); break;
+            await kirim('😈 *Dare:* ' + acakDari(DARE, jid + '|dare')); break;
           case 'slot': {
-            const a = acakDari(SLOT), b = acakDari(SLOT), c = acakDari(SLOT);
+            const pilihSlot = () => SLOT[Math.floor(Math.random() * SLOT.length)];
+            const a = pilihSlot(), b = pilihSlot(), c = pilihSlot();
             await kirim(`🎰 | ${a} | ${b} | ${c} |\n${a === b && b === c ? 'JACKPOT! 🎉' : a === b || b === c || a === c ? 'Hampir! Dua sama 😮' : 'Belum beruntung 😅'}`);
             break;
           }
           case 'suit': {
             const pilihan = arg.toLowerCase();
             if (!SUIT[pilihan]) { await kirim('Contoh: !suit batu (pilih batu, gunting, atau kertas)'); break; }
-            const bot = acakDari(Object.keys(SUIT));
+            const bot = Object.keys(SUIT)[Math.floor(Math.random() * 3)];
             const hasil = pilihan === bot ? 'Seri 🤝' : MENANG[pilihan] === bot ? 'Kamu menang! 🎉' : 'Aku menang! 😎';
             await kirim(`Kamu: ${SUIT[pilihan]} ${pilihan}\nAku: ${SUIT[bot]} ${bot}\n${hasil}`);
             break;
