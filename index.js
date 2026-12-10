@@ -302,24 +302,6 @@ async function ambil(sumber, audio) {
 }
 
 // ---------- stiker ----------
-async function bikinStikerLama(buf, video) {
-  if (!video) {
-    return sharp(buf)
-      .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
-      .webp().toBuffer();
-  }
-  const id = idBaru();
-  const masuk = `${TMP}/${id}.mp4`, keluar = `${TMP}/${id}.webp`;
-  fs.writeFileSync(masuk, buf);
-  try {
-    await jalankan('ffmpeg', [
-      '-y', '-i', masuk, '-t', '6', '-an',
-      '-vf', 'fps=15,scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000',
-      '-loop', '0', '-c:v', 'libwebp', '-q:v', '40', '-compression_level', '6', keluar,
-    ]);
-    return fs.readFileSync(keluar);
-  } finally { hapus(masuk, keluar); }
-}
 
 // Stiker teks gaya "brat": huruf kecil, rata kiri, agak blur
 function bungkus(kata, maks) {
