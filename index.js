@@ -6,7 +6,9 @@ import makeWASocket, {
   downloadContentFromMessage,
 } from 'baileys';
 import pino from 'pino';
-import sharp from 'sharp';
+let sharp = null;
+try { sharp = (await import('sharp')).default; } catch (e) { console.log('[INFO] sharp tidak bisa dipakai, fitur gambar dimatikan'); sharp = () => { console.log(new Error('SHARP DIPANGGIL').stack); throw new Error('Fitur gambar tidak tersedia'); }; }
+process.on('unhandledRejection', (e) => console.log('[ERROR]', e?.message || e));
 import QRCode from 'qrcode';
 import jsQR from 'jsqr';
 import fs from 'fs';
@@ -300,7 +302,7 @@ async function ambil(sumber, audio) {
 }
 
 // ---------- stiker ----------
-async function bikinStiker(buf, video) {
+async function bikinStikerLama(buf, video) {
   if (!video) {
     return sharp(buf)
       .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
@@ -1180,3 +1182,29 @@ async function mulai() {
 }
 
 mulai();
+
+// ---------- stiker via ffmpeg (tanpa sharp) ----------
+async function bikinStikerLama(buf, video) {
+  const { execFile } = await import('node:child_process');
+  const fsp = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const id = Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+  const inp = path.join(os.tmpdir(), 'stk_' + id + '.in');
+  const out = path.join(os.tmpdir(), 'stk_' + id + '.webp');
+  const vf = 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
+  const args = video
+    ? ['-y', '-t', '6', '-i', inp, '-vf', 'fps=12,' + vf, '-c:v', 'libwebp_anim', '-loop', '0', '-an', '-quality', '40', out]
+    : ['-y', '-i', inp, '-vf', vf, '-frames:v', '1', '-c:v', 'libwebp', '-quality', '75', out];
+  try {
+    await fsp.writeFile(inp, buf);
+    await new Promise((resolve, reject) => {
+      execFile('ffmpeg', args, { timeout: 60000 }, (err, so, se) =>
+        err ? reject(new Error('ffmpeg gagal: ' + String(se || err.message).slice(-300))) : resolve());
+    });
+    return await fsp.readFile(out);
+  } finally {
+    fsp.unlink(inp).catch(() => {});
+    fsp.unlink(out).catch(() => {});
+  }
+}
